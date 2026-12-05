@@ -13,6 +13,14 @@
 // Wi-Fi Operational Settings
 #define CONFIG_WIFI_MAXIMUM_RETRY   5
 
+// Experimental Wi-Fi CSI Motion Sensor (1 = enabled, 0 = disabled)
+#define CONFIG_CSI_EXPERIMENT_ENABLED   1
+#define CONFIG_CSI_PING_INTERVAL_MS     100   // 10 Hz probe packets to gateway
+#define CONFIG_CSI_GRAPH_BUFFER_SIZE    120   // 120 seconds @ 1s resolution
+#define CONFIG_CSI_LONG_BUFFER_SIZE     1440  // 1440 minutes = 24 hours @ 1-min resolution
+#define CONFIG_CSI_DEFAULT_THRESHOLD    5.0f  // Default motion detection threshold
+#define CONFIG_CSI_HOLD_SEC             5     // Hold motion-detected state for N seconds
+
 // NTP Configuration
 #define CONFIG_NTP_SERVER           "pool.ntp.org"
 #define CONFIG_TIMEZONE_JST         "JST-9"

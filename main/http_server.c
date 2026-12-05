@@ -1,5 +1,6 @@
 #include "http_server.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include "esp_log.h"
@@ -12,6 +13,7 @@
 #include "cast_client.h"
 #include "announce_history.h"
 #include "thermal_logic.h"
+#include "csi_sensor.h"
 
 static const char *TAG = "HTTP_SERVER";
 static httpd_handle_t s_server = NULL;
@@ -173,6 +175,151 @@ static esp_err_t graph_api_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+// Handler for /api/csi (streaming experimental 1s Wi-Fi CSI motion samples)
+static esp_err_t csi_api_handler(httpd_req_t *req)
+{
+    csi_status_t st;
+    csi_sensor_get_status(&st);
+    int count = csi_sensor_get_graph_count();
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache, no-store, must-revalidate");
+
+    char hdr_buf[192];
+    int hdr_len = snprintf(hdr_buf, sizeof(hdr_buf),
+        "{\"enabled\":%s,\"motion\":%s,\"score\":%.2f,\"threshold\":%.1f,\"rssi\":%d,\"pps\":%u,\"samples\":[",
+        st.enabled ? "true" : "false",
+        st.motion_detected ? "true" : "false",
+        st.current_score,
+        st.threshold,
+        (int)st.latest_rssi,
+        (unsigned)st.latest_pps);
+    httpd_resp_send_chunk(req, hdr_buf, hdr_len);
+
+    if (count > 0) {
+        #define CSI_CHUNK_SAMPLES 16
+        csi_graph_sample_t chunk_buf[CSI_CHUNK_SAMPLES];
+        char json_buf[1024];
+
+        int sent = 0;
+        while (sent < count) {
+            int to_read = count - sent;
+            if (to_read > CSI_CHUNK_SAMPLES) to_read = CSI_CHUNK_SAMPLES;
+            int n = csi_sensor_get_graph_samples_range(chunk_buf, sent, to_read);
+            if (n <= 0) break;
+
+            int offset = 0;
+            for (int i = 0; i < n; i++) {
+                int len = snprintf(json_buf + offset, sizeof(json_buf) - offset,
+                    "%s{\"t\":%lu,\"s\":%.2f,\"p\":%u,\"r\":%d}",
+                    (sent + i > 0) ? "," : "",
+                    (unsigned long)chunk_buf[i].timestamp,
+                    chunk_buf[i].score,
+                    (unsigned)chunk_buf[i].pkt_count,
+                    (int)chunk_buf[i].rssi);
+                if (len > 0) {
+                    offset += len;
+                }
+                if (sizeof(json_buf) - offset < 80) {
+                    httpd_resp_send_chunk(req, json_buf, offset);
+                    offset = 0;
+                }
+            }
+            if (offset > 0) {
+                httpd_resp_send_chunk(req, json_buf, offset);
+            }
+            sent += n;
+        }
+    }
+
+    httpd_resp_send_chunk(req, "]}", 2);
+    httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
+}
+
+static esp_err_t csi_threshold_handler(httpd_req_t *req)
+{
+    char query[64];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        char val_str[16];
+        if (httpd_query_key_value(query, "val", val_str, sizeof(val_str)) == ESP_OK) {
+            float val = strtof(val_str, NULL);
+            csi_sensor_set_threshold(val);
+        }
+    }
+    csi_status_t st;
+    csi_sensor_get_status(&st);
+    char resp[64];
+    snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"threshold\":%.1f}", st.threshold);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, resp, strlen(resp));
+    return ESP_OK;
+}
+
+static esp_err_t csi_reset_handler(httpd_req_t *req)
+{
+    csi_sensor_reset();
+    const char *resp = "{\"status\":\"ok\"}";
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, resp, strlen(resp));
+    return ESP_OK;
+}
+
+// Handler for /api/csi_long (streaming up to 24h of 1-minute CSI summaries)
+static esp_err_t csi_long_api_handler(httpd_req_t *req)
+{
+    csi_status_t st;
+    csi_sensor_get_status(&st);
+    int count = csi_sensor_get_long_count();
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache, no-store, must-revalidate");
+
+    char hdr_buf[64];
+    int hdr_len = snprintf(hdr_buf, sizeof(hdr_buf),
+        "{\"threshold\":%.1f,\"samples\":[", st.threshold);
+    httpd_resp_send_chunk(req, hdr_buf, hdr_len);
+
+    if (count > 0) {
+        #define CSI_LONG_CHUNK_SAMPLES 16
+        csi_long_sample_t chunk_buf[CSI_LONG_CHUNK_SAMPLES];
+        char json_buf[1024];
+
+        int sent = 0;
+        while (sent < count) {
+            int to_read = count - sent;
+            if (to_read > CSI_LONG_CHUNK_SAMPLES) to_read = CSI_LONG_CHUNK_SAMPLES;
+            int n = csi_sensor_get_long_samples_range(chunk_buf, sent, to_read);
+            if (n <= 0) break;
+
+            int offset = 0;
+            for (int i = 0; i < n; i++) {
+                int len = snprintf(json_buf + offset, sizeof(json_buf) - offset,
+                    "%s{\"t\":%lu,\"a\":%.2f,\"m\":%.2f}",
+                    (sent + i > 0) ? "," : "",
+                    (unsigned long)chunk_buf[i].timestamp,
+                    chunk_buf[i].avg_score,
+                    chunk_buf[i].max_score);
+                if (len > 0) {
+                    offset += len;
+                }
+                if (sizeof(json_buf) - offset < 80) {
+                    httpd_resp_send_chunk(req, json_buf, offset);
+                    offset = 0;
+                }
+            }
+            if (offset > 0) {
+                httpd_resp_send_chunk(req, json_buf, offset);
+            }
+            sent += n;
+        }
+    }
+
+    httpd_resp_send_chunk(req, "]}", 2);
+    httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
+}
+
 // Root Dashboard Handler
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
@@ -211,6 +358,15 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "#chart-wrap{position:relative;width:100%;min-height:180px;}"
         "#chart-svg{width:100%;height:auto;display:none;user-select:none;touch-action:none;}"
         "#chart-tooltip{position:absolute;display:none;background:rgba(20,25,35,0.92);color:#fff;padding:8px 12px;border-radius:8px;font-size:11px;line-height:1.5;pointer-events:none;z-index:20;box-shadow:0 4px 12px rgba(0,0,0,0.18);}"
+        "#csi-wrap{position:relative;width:100%;min-height:160px;}"
+        "#csi-svg{width:100%;height:auto;display:none;user-select:none;touch-action:none;}"
+        "#csi-tooltip{position:absolute;display:none;background:rgba(20,25,35,0.92);color:#fff;padding:8px 12px;border-radius:8px;font-size:11px;line-height:1.5;pointer-events:none;z-index:20;box-shadow:0 4px 12px rgba(0,0,0,0.18);}"
+        "#csi-long-wrap{position:relative;width:100%;min-height:160px;}"
+        "#csi-long-svg{width:100%;height:auto;display:none;user-select:none;touch-action:none;}"
+        "#csi-long-tooltip{position:absolute;display:none;background:rgba(20,25,35,0.92);color:#fff;padding:8px 12px;border-radius:8px;font-size:11px;line-height:1.5;pointer-events:none;z-index:20;box-shadow:0 4px 12px rgba(0,0,0,0.18);}"
+        ".csi-controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin:8px 0 10px 0;padding:8px 12px;background:#f8f9fa;border-radius:8px;font-size:12px;}"
+        ".btn-sm{background:#5f6368;color:#fff;border:none;padding:6px 12px;border-radius:6px;font-size:12px;cursor:pointer;font-weight:bold;}"
+        ".btn-sm:hover{background:#44474a;}"
         "</style></head><body>"
         "<div class=\"container\">"
         "<div class=\"card\">"
@@ -242,6 +398,43 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "</div>"
         "</div>"
         "<div class=\"card\">"
+        "<div class=\"chart-header\">"
+        "<h2 style=\"margin:0;border:none;padding:0;\">📡 Wi-Fi CSI 動き検知（実験・ローカル）</h2>"
+        "<span id=\"csi-info\" style=\"font-size:12px;color:#777;\"></span>"
+        "</div>"
+        "<div class=\"grid\">"
+        "<div class=\"stat-box\"><div class=\"stat-label\">検知ステータス</div><div class=\"stat-val\" id=\"csi-state\">--</div></div>"
+        "<div class=\"stat-box\"><div class=\"stat-label\">CSI 揺らぎスコア</div><div class=\"stat-val\" id=\"csi-score\">--</div></div>"
+        "<div class=\"stat-box\"><div class=\"stat-label\">受信 / RSSI</div><div class=\"stat-val\" id=\"csi-meta\" style=\"font-size:14px;\">--</div></div>"
+        "</div>"
+        "<div class=\"csi-controls\">"
+        "<label style=\"display:flex;align-items:center;gap:8px;\">しきい値: <input id=\"csi-th-range\" type=\"range\" min=\"1\" max=\"25\" step=\"0.5\" value=\"5.0\" oninput=\"onCsiThInput(this.value)\" onchange=\"setCsiThreshold(this.value)\"> <b id=\"csi-th-val\">5.0</b></label>"
+        "<button class=\"btn-sm\" onclick=\"resetCsi()\">ベースラインリセット</button>"
+        "</div>"
+        "<div id=\"csi-wrap\">"
+        "<div id=\"csi-msg\" style=\"text-align:center;color:#888;padding:36px 0;font-size:13px;\">CSIデータ待機中...</div>"
+        "<svg id=\"csi-svg\" viewBox=\"0 0 600 180\"></svg>"
+        "<div id=\"csi-tooltip\"></div>"
+        "</div>"
+        "</div>"
+        "<div class=\"card\">"
+        "<div class=\"chart-header\">"
+        "<h2 style=\"margin:0;border:none;padding:0;\">🕒 直近24時間 CSI 履歴（留守中確認用・1分刻み）</h2>"
+        "<span id=\"csi-long-info\" style=\"font-size:12px;color:#777;\"></span>"
+        "</div>"
+        "<div class=\"chart-legend\">"
+        "<span class=\"legend-item\"><span class=\"dot\" style=\"background:#0f9d58;\"></span>1分平均</span>"
+        "<span class=\"legend-item\"><span class=\"dot\" style=\"background:#f9ab00;\"></span>1分最大ピーク</span>"
+        "<span class=\"legend-item\"><span class=\"dot\" style=\"background:#ea4335;\"></span>しきい値</span>"
+        "</div>"
+        "<div id=\"csi-long-summary\" style=\"font-size:12px;color:#555;text-align:center;margin-bottom:8px;\">集計中...</div>"
+        "<div id=\"csi-long-wrap\">"
+        "<div id=\"csi-long-msg\" style=\"text-align:center;color:#888;padding:36px 0;font-size:13px;\">1分ごとの履歴収集中（最大24時間保存）...</div>"
+        "<svg id=\"csi-long-svg\" viewBox=\"0 0 600 180\"></svg>"
+        "<div id=\"csi-long-tooltip\"></div>"
+        "</div>"
+        "</div>"
+        "<div class=\"card\">"
         "<h2>Google Home 動作確認テスト</h2>"
         "<button class=\"btn\" onclick=\"testCast()\">Google Home でテスト音声を再生</button>"
         "<div id=\"cast-msg\">リクエスト送信済み（再生開始までお待ちください）</div>"
@@ -267,6 +460,10 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "</div>"
         "<script>"
         "let gGraphData=[];"
+        "let gCsiData=[];"
+        "let gCsiLongData=[];"
+        "let gCsiThreshold=5.0;"
+        "let gCsiThEditing=false;"
         "function updateStatus(){"
         "  fetch('/api/status').then(r=>r.json()).then(d=>{"
         "    document.getElementById('curtain-state').innerText = d.curtain_state || '--';"
@@ -424,6 +621,369 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "  overlay.addEventListener('touchmove',onMove,{passive:true});"
         "  overlay.addEventListener('touchend',onLeave);"
         "}"
+        "function updateCsiLong(){"
+        "  fetch('/api/csi_long').then(r=>r.json()).then(d=>{"
+        "    gCsiLongData=d.samples||[];"
+        "    renderCsiLongGraph(gCsiLongData,d.threshold||gCsiThreshold);"
+        "  }).catch(e=>console.error(e));"
+        "}"
+        "function fmtCsiTime(t){"
+        "  if(t>1600000000){"
+        "    const dt=new Date(t*1000);"
+        "    return String(dt.getHours()).padStart(2,'0')+':'+String(dt.getMinutes()).padStart(2,'0');"
+        "  }"
+        "  return Math.round(t/60)+'m';"
+        "}"
+        "function renderCsiLongGraph(data,th){"
+        "  const msg=document.getElementById('csi-long-msg');"
+        "  const svg=document.getElementById('csi-long-svg');"
+        "  const info=document.getElementById('csi-long-info');"
+        "  const sumEl=document.getElementById('csi-long-summary');"
+        "  if(!data||data.length===0){"
+        "    msg.innerText='1分ごとの履歴収集中（1分経過後に記録が始まります）';"
+        "    msg.style.display='block';svg.style.display='none';info.innerText='';sumEl.innerText='データ待機中';"
+        "    return;"
+        "  }"
+        "  let totA=0,peakM=0;"
+        "  data.forEach(d=>{totA+=d.a;if(d.m>peakM)peakM=d.m;});"
+        "  const meanA=totA/data.length;"
+        "  sumEl.innerHTML='全期間平均: <b>'+meanA.toFixed(2)+'</b> ／ 最大ピーク: <b style=\"color:#e37400;\">'+peakM.toFixed(2)+'</b>';"
+        "  if(data.length===1){"
+        "    msg.innerText='1件記録済（2分経過後からグラフ描画が始まります）';"
+        "    msg.style.display='block';svg.style.display='none';info.innerText='1分分';"
+        "    return;"
+        "  }"
+        "  msg.style.display='none';svg.style.display='block';"
+        "  info.innerText=data.length+'分 ('+(data.length/60).toFixed(1)+'時間分)';"
+        "  const W=600,H=180,pL=42,pR=16,pT=14,pB=24;"
+        "  const pW=W-pL-pR,pH=H-pT-pB;"
+        "  let maxS=Math.max(th*1.3,peakM);"
+        "  maxS=Math.ceil(maxS/5)*5;"
+        "  if(maxS<10)maxS=10;"
+        "  const n=data.length;"
+        "  const getX=i=>pL+(i/(n-1))*pW;"
+        "  const getY=v=>pT+pH-(Math.min(Math.max(0,v),maxS)/maxS)*pH;"
+        "  let s='';"
+        "  for(let i=0;i<=4;i++){"
+        "    const yVal=pT+(pH/4)*i;"
+        "    const sVal=maxS-(maxS/4)*i;"
+        "    s+='<line x1=\"'+pL+'\" y1=\"'+yVal+'\" x2=\"'+(pL+pW)+'\" y2=\"'+yVal+'\" stroke=\"#e5e7eb\" stroke-dasharray=\"3,3\"/>';"
+        "    s+='<text x=\"'+(pL-6)+'\" y=\"'+(yVal+3)+'\" fill=\"#777\" font-size=\"10\" text-anchor=\"end\">'+sVal.toFixed(0)+'</text>';"
+        "  }"
+        "  const xTicks=Math.min(5,n);"
+        "  for(let i=0;i<xTicks;i++){"
+        "    const idx=Math.round((i/(xTicks-1))*(n-1));"
+        "    s+='<text x=\"'+getX(idx).toFixed(1)+'\" y=\"'+(pT+pH+16)+'\" fill=\"#888\" font-size=\"10\" text-anchor=\"middle\">'+fmtCsiTime(data[idx].t)+'</text>';"
+        "  }"
+        "  const thY=getY(th).toFixed(1);"
+        "  s+='<line x1=\"'+pL+'\" y1=\"'+thY+'\" x2=\"'+(pL+pW)+'\" y2=\"'+thY+'\" stroke=\"#ea4335\" stroke-width=\"1.2\" stroke-dasharray=\"5,4\"/>';"
+        "  let maxArea='',maxLine='',avgLine='';"
+        "  data.forEach((d,i)=>{"
+        "    const x=getX(i).toFixed(1),ym=getY(d.m).toFixed(1),ya=getY(d.a).toFixed(1);"
+        "    maxArea+=(i===0?'M ':' L ')+x+' '+ym;"
+        "    maxLine+=x+','+ym+' ';"
+        "    avgLine+=x+','+ya+' ';"
+        "  });"
+        "  s+='<path d=\"'+maxArea+' L '+getX(n-1).toFixed(1)+' '+(pT+pH)+' L '+getX(0).toFixed(1)+' '+(pT+pH)+' Z\" fill=\"rgba(249,171,0,0.16)\"/>';"
+        "  s+='<polyline points=\"'+maxLine+'\" fill=\"none\" stroke=\"#f9ab00\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>';"
+        "  s+='<polyline points=\"'+avgLine+'\" fill=\"none\" stroke=\"#0f9d58\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>';"
+        "  s+='<g id=\"csi-long-cur\" style=\"display:none;\"><line id=\"csi-long-line\" x1=\"0\" y1=\"'+pT+'\" x2=\"0\" y2=\"'+(pT+pH)+'\" stroke=\"#666\" stroke-dasharray=\"3,3\"/><circle id=\"csi-long-dotm\" r=\"3.5\" fill=\"#f9ab00\" stroke=\"#fff\" stroke-width=\"1.5\"/><circle id=\"csi-long-dota\" r=\"3.5\" fill=\"#0f9d58\" stroke=\"#fff\" stroke-width=\"1.5\"/></g>';"
+        "  s+='<rect id=\"csi-long-overlay\" x=\"'+pL+'\" y=\"'+pT+'\" width=\"'+pW+'\" height=\"'+pH+'\" fill=\"transparent\" style=\"cursor:crosshair;\"/>';"
+        "  svg.innerHTML=s;"
+        "  attachCsiLongEvents(pL,pW,pT,pH,maxS);"
+        "}"
+        "function attachCsiLongEvents(pL,pW,pT,pH,maxS){"
+        "  const overlay=document.getElementById('csi-long-overlay');"
+        "  const svg=document.getElementById('csi-long-svg');"
+        "  const grp=document.getElementById('csi-long-cur');"
+        "  const line=document.getElementById('csi-long-line');"
+        "  const dotM=document.getElementById('csi-long-dotm');"
+        "  const dotA=document.getElementById('csi-long-dota');"
+        "  const tt=document.getElementById('csi-long-tooltip');"
+        "  const wrap=document.getElementById('csi-long-wrap');"
+        "  if(!overlay||!gCsiLongData||gCsiLongData.length<2)return;"
+        "  function onMove(e){"
+        "    const rect=svg.getBoundingClientRect();"
+        "    const cx=e.touches?e.touches[0].clientX:e.clientX;"
+        "    const cy=e.touches?e.touches[0].clientY:e.clientY;"
+        "    const svgX=((cx-rect.left)/rect.width)*600;"
+        "    if(svgX<pL||svgX>pL+pW){onLeave();return;}"
+        "    const n=gCsiLongData.length;"
+        "    let idx=Math.round(((svgX-pL)/pW)*(n-1));"
+        "    if(idx<0)idx=0;if(idx>=n)idx=n-1;"
+        "    const d=gCsiLongData[idx];"
+        "    const ptX=pL+(idx/(n-1))*pW;"
+        "    const getY=v=>pT+pH-(Math.min(Math.max(0,v),maxS)/maxS)*pH;"
+        "    grp.style.display='block';"
+        "    line.setAttribute('x1',ptX);line.setAttribute('x2',ptX);"
+        "    dotM.setAttribute('cx',ptX);dotM.setAttribute('cy',getY(d.m));"
+        "    dotA.setAttribute('cx',ptX);dotA.setAttribute('cy',getY(d.a));"
+        "    let hdr=fmtCsiTime(d.t);"
+        "    if(d.t>1600000000){"
+        "      const dt=new Date(d.t*1000);"
+        "      hdr=(dt.getMonth()+1)+'/'+dt.getDate()+' '+hdr;"
+        "    }"
+        "    tt.innerHTML='<div style=\"font-weight:bold;margin-bottom:2px;\">'+hdr+'</div>'"
+        "      +'<div style=\"color:#a5d6a7;\">● 平均: <b>'+d.a.toFixed(2)+'</b></div>'"
+        "      +'<div style=\"color:#ffe082;\">● 最大: <b>'+d.m.toFixed(2)+'</b></div>';"
+        "    tt.style.display='block';"
+        "    const wrapRect=wrap.getBoundingClientRect();"
+        "    let left=cx-wrapRect.left+12;"
+        "    if(left+130>wrapRect.width)left=cx-wrapRect.left-140;"
+        "    let top=cy-wrapRect.top-55;"
+        "    if(top<0)top=10;"
+        "    tt.style.left=left+'px';tt.style.top=top+'px';"
+        "  }"
+        "  function onLeave(){grp.style.display='none';tt.style.display='none';}"
+        "  overlay.addEventListener('mousemove',onMove);"
+        "  overlay.addEventListener('mouseleave',onLeave);"
+        "  overlay.addEventListener('touchmove',onMove,{passive:true});"
+        "  overlay.addEventListener('touchend',onLeave);"
+        "}"
+        "function onCsiThInput(v){gCsiThEditing=true;document.getElementById('csi-th-val').innerText=parseFloat(v).toFixed(1);}"
+        "function setCsiThreshold(v){"
+        "  gCsiThEditing=false;"
+        "  fetch('/api/csi_threshold?val='+encodeURIComponent(v)).then(()=>{"
+        "    gCsiThreshold=parseFloat(v);"
+        "    pollCsi();"
+        "    if(gCsiLongData&&gCsiLongData.length>=2)renderCsiLongGraph(gCsiLongData,gCsiThreshold);"
+        "  });"
+        "}"
+        "function resetCsi(){"
+        "  fetch('/api/csi_reset').then(()=>pollCsi());"
+        "}"
+        "function pollCsi(){"
+        "  fetch('/api/csi').then(r=>r.json()).then(d=>{"
+        "    const stEl=document.getElementById('csi-state');"
+        "    if(!d.enabled){stEl.innerText='無効';stEl.style.color='#777';}"
+        "    else if(d.motion){stEl.innerText='動き検知';stEl.style.color='#ea4335';}"
+        "    else{stEl.innerText='静止';stEl.style.color='#0f9d58';}"
+        "    document.getElementById('csi-score').innerText=d.score.toFixed(2);"
+        "    document.getElementById('csi-meta').innerText=d.pps+' pkt/s / '+d.rssi+' dBm';"
+        "    gCsiThreshold=d.threshold;"
+        "    if(!gCsiThEditing){"
+        "      document.getElementById('csi-th-range').value=d.threshold.toFixed(1);"
+        "      document.getElementById('csi-th-val').innerText=d.threshold.toFixed(1);"
+        "    }"
+        "    gCsiData=d.samples||[];"
+        "    renderCsiGraph(gCsiData,d.threshold);"
+        "  }).catch(e=>console.error(e)).finally(()=>{"
+        "    setTimeout(pollCsi,1500);"
+        "  });"
+        "}"
+        "function renderCsiGraph(data,th){"
+        "  const msg=document.getElementById('csi-msg');"
+        "  const svg=document.getElementById('csi-svg');"
+        "  const info=document.getElementById('csi-info');"
+        "  if(!data||data.length<2){"
+        "    msg.innerText='CSIデータ収集中（毎秒更新・最大120秒表示）';"
+        "    msg.style.display='block';svg.style.display='none';info.innerText=data?data.length+'秒分':'';"
+        "    return;"
+        "  }"
+        "  msg.style.display='none';svg.style.display='block';"
+        "  info.innerText='直近 '+data.length+'秒 (1秒刻み)';"
+        "  const W=600,H=180,pL=42,pR=16,pT=14,pB=24;"
+        "  const pW=W-pL-pR,pH=H-pT-pB;"
+        "  let maxS=th*1.3;"
+        "  data.forEach(d=>{if(d.s>maxS)maxS=d.s;});"
+        "  maxS=Math.ceil(maxS/5)*5;"
+        "  if(maxS<10)maxS=10;"
+        "  const n=data.length;"
+        "  const getX=i=>pL+(i/(n-1))*pW;"
+        "  const getY=v=>pT+pH-(Math.min(Math.max(0,v),maxS)/maxS)*pH;"
+        "  let s='';"
+        "  for(let i=0;i<=4;i++){"
+        "    const yVal=pT+(pH/4)*i;"
+        "    const sVal=maxS-(maxS/4)*i;"
+        "    s+='<line x1=\"'+pL+'\" y1=\"'+yVal+'\" x2=\"'+(pL+pW)+'\" y2=\"'+yVal+'\" stroke=\"#e5e7eb\" stroke-dasharray=\"3,3\"/>';"
+        "    s+='<text x=\"'+(pL-6)+'\" y=\"'+(yVal+3)+'\" fill=\"#777\" font-size=\"10\" text-anchor=\"end\">'+sVal.toFixed(0)+'</text>';"
+        "  }"
+        "  const xTicks=Math.min(5,n);"
+        "  for(let i=0;i<xTicks;i++){"
+        "    const idx=Math.round((i/(xTicks-1))*(n-1));"
+        "    const secAgo=(n-1-idx);"
+        "    const lbl=secAgo===0?'現在':'-'+secAgo+'s';"
+        "    s+='<text x=\"'+getX(idx).toFixed(1)+'\" y=\"'+(pT+pH+16)+'\" fill=\"#888\" font-size=\"10\" text-anchor=\"middle\">'+lbl+'</text>';"
+        "  }"
+        "  const thY=getY(th).toFixed(1);"
+        "  s+='<line x1=\"'+pL+'\" y1=\"'+thY+'\" x2=\"'+(pL+pW)+'\" y2=\"'+thY+'\" stroke=\"#ea4335\" stroke-width=\"1.2\" stroke-dasharray=\"5,4\"/>';"
+        "  let areaPts='',linePts='';"
+        "  data.forEach((d,i)=>{"
+        "    const x=getX(i).toFixed(1),y=getY(d.s).toFixed(1);"
+        "    areaPts+=(i===0?'M ':' L ')+x+' '+y;"
+        "    linePts+=x+','+y+' ';"
+        "  });"
+        "  s+='<path d=\"'+areaPts+' L '+getX(n-1).toFixed(1)+' '+(pT+pH)+' L '+getX(0).toFixed(1)+' '+(pT+pH)+' Z\" fill=\"rgba(15,157,88,0.14)\"/>';"
+        "  s+='<polyline points=\"'+linePts+'\" fill=\"none\" stroke=\"#0f9d58\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>';"
+        "  data.forEach((d,i)=>{if(d.s>=th){s+='<circle cx=\"'+getX(i).toFixed(1)+'\" cy=\"'+getY(d.s).toFixed(1)+'\" r=\"2.8\" fill=\"#ea4335\"/>';}});"
+        "  s+='<g id=\"csi-cur-grp\" style=\"display:none;\"><line id=\"csi-cur-line\" x1=\"0\" y1=\"'+pT+'\" x2=\"0\" y2=\"'+(pT+pH)+'\" stroke=\"#666\" stroke-dasharray=\"3,3\"/><circle id=\"csi-cur-dot\" r=\"4\" fill=\"#0f9d58\" stroke=\"#fff\" stroke-width=\"1.5\"/></g>';"
+        "  s+='<rect id=\"csi-overlay\" x=\"'+pL+'\" y=\"'+pT+'\" width=\"'+pW+'\" height=\"'+pH+'\" fill=\"transparent\" style=\"cursor:crosshair;\"/>';"
+        "  svg.innerHTML=s;"
+        "  attachCsiEvents(pL,pW,pT,pH,maxS,th);"
+        "}"
+        "function attachCsiEvents(pL,pW,pT,pH,maxS,th){"
+        "  const overlay=document.getElementById('csi-overlay');"
+        "  const svg=document.getElementById('csi-svg');"
+        "  const grp=document.getElementById('csi-cur-grp');"
+        "  const line=document.getElementById('csi-cur-line');"
+        "  const dot=document.getElementById('csi-cur-dot');"
+        "  const tt=document.getElementById('csi-tooltip');"
+        "  const wrap=document.getElementById('csi-wrap');"
+        "  if(!overlay||!gCsiData||gCsiData.length<2)return;"
+        "  function onMove(e){"
+        "    const rect=svg.getBoundingClientRect();"
+        "    const cx=e.touches?e.touches[0].clientX:e.clientX;"
+        "    const cy=e.touches?e.touches[0].clientY:e.clientY;"
+        "    const svgX=((cx-rect.left)/rect.width)*600;"
+        "    if(svgX<pL||svgX>pL+pW){onLeave();return;}"
+        "    const n=gCsiData.length;"
+        "    let idx=Math.round(((svgX-pL)/pW)*(n-1));"
+        "    if(idx<0)idx=0;if(idx>=n)idx=n-1;"
+        "    const d=gCsiData[idx];"
+        "    const ptX=pL+(idx/(n-1))*pW;"
+        "    const ptY=pT+pH-(Math.min(Math.max(0,d.s),maxS)/maxS)*pH;"
+        "    grp.style.display='block';"
+        "    line.setAttribute('x1',ptX);line.setAttribute('x2',ptX);"
+        "    dot.setAttribute('cx',ptX);dot.setAttribute('cy',ptY);"
+        "    dot.setAttribute('fill',d.s>=th?'#ea4335':'#0f9d58');"
+        "    const secAgo=(n-1-idx);"
+        "    tt.innerHTML='<div style=\"font-weight:bold;margin-bottom:2px;\">'+(secAgo===0?'現在':secAgo+'秒前')+'</div>'"
+        "      +'<div>● スコア: <b>'+d.s.toFixed(2)+'</b>'+(d.s>=th?' (検知)':'')+'</div>'"
+        "      +'<div>● 受信数: <b>'+d.p+' pkt/s</b></div>'"
+        "      +'<div>● RSSI: <b>'+d.r+' dBm</b></div>';"
+        "    tt.style.display='block';"
+        "    const wrapRect=wrap.getBoundingClientRect();"
+        "    let left=cx-wrapRect.left+12;"
+        "    if(left+130>wrapRect.width)left=cx-wrapRect.left-140;"
+        "    let top=cy-wrapRect.top-55;"
+        "    if(top<0)top=10;"
+        "    tt.style.left=left+'px';tt.style.top=top+'px';"
+        "  }"
+        "  function onLeave(){grp.style.display='none';tt.style.display='none';}"
+        "  overlay.addEventListener('mousemove',onMove);"
+        "  overlay.addEventListener('mouseleave',onLeave);"
+        "  overlay.addEventListener('touchmove',onMove,{passive:true});"
+        "  overlay.addEventListener('touchend',onLeave);"
+        "}"
+        "function updateCsiLong(){"
+        "  fetch('/api/csi_long').then(r=>r.json()).then(d=>{"
+        "    gCsiLongData=d.samples||[];"
+        "    renderCsiLongGraph(gCsiLongData,d.threshold||gCsiThreshold);"
+        "  }).catch(e=>console.error(e));"
+        "}"
+        "function fmtCsiTime(t){"
+        "  if(t>1600000000){"
+        "    const dt=new Date(t*1000);"
+        "    return String(dt.getHours()).padStart(2,'0')+':'+String(dt.getMinutes()).padStart(2,'0');"
+        "  }"
+        "  return Math.round(t/60)+'m';"
+        "}"
+        "function renderCsiLongGraph(data,th){"
+        "  const msg=document.getElementById('csi-long-msg');"
+        "  const svg=document.getElementById('csi-long-svg');"
+        "  const info=document.getElementById('csi-long-info');"
+        "  const sumEl=document.getElementById('csi-long-summary');"
+        "  if(!data||data.length===0){"
+        "    msg.innerText='1分ごとの履歴収集中（1分経過後に記録が始まります）';"
+        "    msg.style.display='block';svg.style.display='none';info.innerText='';sumEl.innerText='データ待機中';"
+        "    return;"
+        "  }"
+        "  let totA=0,peakM=0;"
+        "  data.forEach(d=>{totA+=d.a;if(d.m>peakM)peakM=d.m;});"
+        "  const meanA=totA/data.length;"
+        "  sumEl.innerHTML='全期間平均: <b>'+meanA.toFixed(2)+'</b> ／ 最大ピーク: <b style=\"color:#e37400;\">'+peakM.toFixed(2)+'</b>';"
+        "  if(data.length===1){"
+        "    msg.innerText='1件記録済（2分経過後からグラフ描画が始まります）';"
+        "    msg.style.display='block';svg.style.display='none';info.innerText='1分分';"
+        "    return;"
+        "  }"
+        "  msg.style.display='none';svg.style.display='block';"
+        "  info.innerText=data.length+'分 ('+(data.length/60).toFixed(1)+'時間分)';"
+        "  const W=600,H=180,pL=42,pR=16,pT=14,pB=24;"
+        "  const pW=W-pL-pR,pH=H-pT-pB;"
+        "  let maxS=Math.max(th*1.3,peakM);"
+        "  maxS=Math.ceil(maxS/5)*5;"
+        "  if(maxS<10)maxS=10;"
+        "  const n=data.length;"
+        "  const getX=i=>pL+(i/(n-1))*pW;"
+        "  const getY=v=>pT+pH-(Math.min(Math.max(0,v),maxS)/maxS)*pH;"
+        "  let s='';"
+        "  for(let i=0;i<=4;i++){"
+        "    const yVal=pT+(pH/4)*i;"
+        "    const sVal=maxS-(maxS/4)*i;"
+        "    s+='<line x1=\"'+pL+'\" y1=\"'+yVal+'\" x2=\"'+(pL+pW)+'\" y2=\"'+yVal+'\" stroke=\"#e5e7eb\" stroke-dasharray=\"3,3\"/>';"
+        "    s+='<text x=\"'+(pL-6)+'\" y=\"'+(yVal+3)+'\" fill=\"#777\" font-size=\"10\" text-anchor=\"end\">'+sVal.toFixed(0)+'</text>';"
+        "  }"
+        "  const xTicks=Math.min(5,n);"
+        "  for(let i=0;i<xTicks;i++){"
+        "    const idx=Math.round((i/(xTicks-1))*(n-1));"
+        "    s+='<text x=\"'+getX(idx).toFixed(1)+'\" y=\"'+(pT+pH+16)+'\" fill=\"#888\" font-size=\"10\" text-anchor=\"middle\">'+fmtCsiTime(data[idx].t)+'</text>';"
+        "  }"
+        "  const thY=getY(th).toFixed(1);"
+        "  s+='<line x1=\"'+pL+'\" y1=\"'+thY+'\" x2=\"'+(pL+pW)+'\" y2=\"'+thY+'\" stroke=\"#ea4335\" stroke-width=\"1.2\" stroke-dasharray=\"5,4\"/>';"
+        "  let maxArea='',maxLine='',avgLine='';"
+        "  data.forEach((d,i)=>{"
+        "    const x=getX(i).toFixed(1),ym=getY(d.m).toFixed(1),ya=getY(d.a).toFixed(1);"
+        "    maxArea+=(i===0?'M ':' L ')+x+' '+ym;"
+        "    maxLine+=x+','+ym+' ';"
+        "    avgLine+=x+','+ya+' ';"
+        "  });"
+        "  s+='<path d=\"'+maxArea+' L '+getX(n-1).toFixed(1)+' '+(pT+pH)+' L '+getX(0).toFixed(1)+' '+(pT+pH)+' Z\" fill=\"rgba(249,171,0,0.16)\"/>';"
+        "  s+='<polyline points=\"'+maxLine+'\" fill=\"none\" stroke=\"#f9ab00\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>';"
+        "  s+='<polyline points=\"'+avgLine+'\" fill=\"none\" stroke=\"#0f9d58\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>';"
+        "  s+='<g id=\"csi-long-cur\" style=\"display:none;\"><line id=\"csi-long-line\" x1=\"0\" y1=\"'+pT+'\" x2=\"0\" y2=\"'+(pT+pH)+'\" stroke=\"#666\" stroke-dasharray=\"3,3\"/><circle id=\"csi-long-dotm\" r=\"3.5\" fill=\"#f9ab00\" stroke=\"#fff\" stroke-width=\"1.5\"/><circle id=\"csi-long-dota\" r=\"3.5\" fill=\"#0f9d58\" stroke=\"#fff\" stroke-width=\"1.5\"/></g>';"
+        "  s+='<rect id=\"csi-long-overlay\" x=\"'+pL+'\" y=\"'+pT+'\" width=\"'+pW+'\" height=\"'+pH+'\" fill=\"transparent\" style=\"cursor:crosshair;\"/>';"
+        "  svg.innerHTML=s;"
+        "  attachCsiLongEvents(pL,pW,pT,pH,maxS);"
+        "}"
+        "function attachCsiLongEvents(pL,pW,pT,pH,maxS){"
+        "  const overlay=document.getElementById('csi-long-overlay');"
+        "  const svg=document.getElementById('csi-long-svg');"
+        "  const grp=document.getElementById('csi-long-cur');"
+        "  const line=document.getElementById('csi-long-line');"
+        "  const dotM=document.getElementById('csi-long-dotm');"
+        "  const dotA=document.getElementById('csi-long-dota');"
+        "  const tt=document.getElementById('csi-long-tooltip');"
+        "  const wrap=document.getElementById('csi-long-wrap');"
+        "  if(!overlay||!gCsiLongData||gCsiLongData.length<2)return;"
+        "  function onMove(e){"
+        "    const rect=svg.getBoundingClientRect();"
+        "    const cx=e.touches?e.touches[0].clientX:e.clientX;"
+        "    const cy=e.touches?e.touches[0].clientY:e.clientY;"
+        "    const svgX=((cx-rect.left)/rect.width)*600;"
+        "    if(svgX<pL||svgX>pL+pW){onLeave();return;}"
+        "    const n=gCsiLongData.length;"
+        "    let idx=Math.round(((svgX-pL)/pW)*(n-1));"
+        "    if(idx<0)idx=0;if(idx>=n)idx=n-1;"
+        "    const d=gCsiLongData[idx];"
+        "    const ptX=pL+(idx/(n-1))*pW;"
+        "    const getY=v=>pT+pH-(Math.min(Math.max(0,v),maxS)/maxS)*pH;"
+        "    grp.style.display='block';"
+        "    line.setAttribute('x1',ptX);line.setAttribute('x2',ptX);"
+        "    dotM.setAttribute('cx',ptX);dotM.setAttribute('cy',getY(d.m));"
+        "    dotA.setAttribute('cx',ptX);dotA.setAttribute('cy',getY(d.a));"
+        "    let hdr=fmtCsiTime(d.t);"
+        "    if(d.t>1600000000){"
+        "      const dt=new Date(d.t*1000);"
+        "      hdr=(dt.getMonth()+1)+'/'+dt.getDate()+' '+hdr;"
+        "    }"
+        "    tt.innerHTML='<div style=\"font-weight:bold;margin-bottom:2px;\">'+hdr+'</div>'"
+        "      +'<div style=\"color:#a5d6a7;\">● 平均: <b>'+d.a.toFixed(2)+'</b></div>'"
+        "      +'<div style=\"color:#ffe082;\">● 最大: <b>'+d.m.toFixed(2)+'</b></div>';"
+        "    tt.style.display='block';"
+        "    const wrapRect=wrap.getBoundingClientRect();"
+        "    let left=cx-wrapRect.left+12;"
+        "    if(left+130>wrapRect.width)left=cx-wrapRect.left-140;"
+        "    let top=cy-wrapRect.top-55;"
+        "    if(top<0)top=10;"
+        "    tt.style.left=left+'px';tt.style.top=top+'px';"
+        "  }"
+        "  function onLeave(){grp.style.display='none';tt.style.display='none';}"
+        "  overlay.addEventListener('mousemove',onMove);"
+        "  overlay.addEventListener('mouseleave',onLeave);"
+        "  overlay.addEventListener('touchmove',onMove,{passive:true});"
+        "  overlay.addEventListener('touchend',onLeave);"
+        "}"
         "function testCast(){"
         "  const msg = document.getElementById('cast-msg');"
         "  msg.style.display = 'block';"
@@ -434,8 +994,10 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "updateStatus();"
         "updateHistory();"
         "updateGraph();"
+        "pollCsi();"
+        "updateCsiLong();"
         "setInterval(()=>{ updateStatus(); updateHistory(); }, 10000);"
-        "setInterval(()=>{ updateGraph(); }, 60000);"
+        "setInterval(()=>{ updateGraph(); updateCsiLong(); }, 60000);"
         "</script></body></html>";
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
@@ -468,6 +1030,26 @@ static esp_err_t audio_get_handler(httpd_req_t *req)
     // Route /api/graph
     if (strcmp(uri, "/api/graph") == 0) {
         return graph_api_handler(req);
+    }
+
+    // Route /api/csi
+    if (strcmp(uri, "/api/csi") == 0) {
+        return csi_api_handler(req);
+    }
+
+    // Route /api/csi_threshold
+    if (strncmp(uri, "/api/csi_threshold", 18) == 0) {
+        return csi_threshold_handler(req);
+    }
+
+    // Route /api/csi_reset
+    if (strcmp(uri, "/api/csi_reset") == 0) {
+        return csi_reset_handler(req);
+    }
+
+    // Route /api/csi_long
+    if (strcmp(uri, "/api/csi_long") == 0) {
+        return csi_long_api_handler(req);
     }
 
     // Route / or /index.html

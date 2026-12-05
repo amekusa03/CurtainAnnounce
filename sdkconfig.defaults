@@ -24,3 +24,6 @@ CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT=y
 # Allow skipping server certificate verification (for Google Home local TLS)
 CONFIG_ESP_TLS_INSECURE=y
 CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY=y
+
+# Experimental Wi-Fi CSI (Channel State Information)
+CONFIG_ESP_WIFI_CSI_ENABLED=y

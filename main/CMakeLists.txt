@@ -10,12 +10,14 @@ idf_component_register(
         "cast_client.c"
         "announce_history.c"
         "web_reporter.c"
+        "csi_sensor.c"
     INCLUDE_DIRS "."
     REQUIRES
         nvs_flash
         esp_wifi
         esp_event
         esp_netif
+        esp_timer
         esp_http_server
         esp_http_client
         spiffs

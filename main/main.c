@@ -17,6 +17,7 @@
 #include "cast_client.h"
 #include "announce_history.h"
 #include "web_reporter.h"
+#include "csi_sensor.h"
 
 static const char *TAG = "MAIN_APP";
 
@@ -176,6 +177,9 @@ void app_main(void)
     // 6. Initialize Wi-Fi
     ESP_LOGI(TAG, "Connecting to Wi-Fi...");
     wifi_manager_init_sta();
+
+    // 6.1 Start experimental Wi-Fi CSI motion sensor (local Web graph only)
+    csi_sensor_start();
 
     // 7. Start Local HTTP Server for audio delivery
     ESP_ERROR_CHECK(http_server_start());
