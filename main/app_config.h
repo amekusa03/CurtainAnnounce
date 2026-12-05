@@ -26,6 +26,7 @@
 // Weather / Outdoor Data Polling
 #define CONFIG_DATA_POLL_INTERVAL_SEC   300   // 5 minutes
 #define CONFIG_HISTORY_BUFFER_SIZE      6     // 6 samples * 5min = 30min trend
+#define CONFIG_GRAPH_BUFFER_SIZE        288   // 288 samples * 5min = 24 hours RAM ring buffer
 
 // Cooldown & Time of Day Restrictions
 #define CONFIG_ANNOUNCE_COOLDOWN_SEC    3600  // 1 hour cooldown between announcements

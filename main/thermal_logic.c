@@ -3,6 +3,8 @@
 #include "esp_log.h"
 #include "app_config.h"
 #include "ntp_client.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "THERMAL_LOGIC";
 
@@ -17,6 +19,12 @@ static int s_last_winter_close_yday = -1; // 冬の窓閉め追跡用
 static int s_last_night_purge_yday = -1; // 夕涼み・ナイトパージ追跡用
 static int s_last_morning_close_yday = -1; // 朝の外気逆転窓閉め追跡用
 
+// 24-hour RAM ring buffer (288 samples @ 5-min intervals)
+static graph_sample_t s_graph_buffer[CONFIG_GRAPH_BUFFER_SIZE];
+static int s_graph_head = 0;
+static int s_graph_count = 0;
+static SemaphoreHandle_t s_graph_mutex = NULL;
+
 void thermal_logic_init(void)
 {
     s_sample_count = 0;
@@ -28,22 +36,57 @@ void thermal_logic_init(void)
     s_last_winter_close_yday = -1;
     s_last_night_purge_yday = -1;
     s_last_morning_close_yday = -1;
+
+    s_graph_head = 0;
+    s_graph_count = 0;
+    if (!s_graph_mutex) {
+        s_graph_mutex = xSemaphoreCreateMutex();
+    }
 }
 
 void thermal_logic_add_sample(float outdoor_temp, float lux, float indoor_temp)
 {
+    time_t now = ntp_client_get_now();
+    if (now == 0) now = time(NULL);
+
     s_history[s_head_idx].outdoor_temp = outdoor_temp;
     s_history[s_head_idx].lux = lux;
     s_history[s_head_idx].indoor_temp = indoor_temp;
-    s_history[s_head_idx].timestamp = ntp_client_get_now();
+    s_history[s_head_idx].timestamp = now;
 
     s_head_idx = (s_head_idx + 1) % CONFIG_HISTORY_BUFFER_SIZE;
     if (s_sample_count < CONFIG_HISTORY_BUFFER_SIZE) {
         s_sample_count++;
     }
 
-    ESP_LOGI(TAG, "Sample added: Temp=%.1f C, Lux=%.1f lx, Indoor=%.1f C (Total %d samples)",
-             outdoor_temp, lux, indoor_temp, s_sample_count);
+    // Record into 24-hour graph buffer
+    if (s_graph_mutex) {
+        xSemaphoreTake(s_graph_mutex, portMAX_DELAY);
+        bool should_record = false;
+        if (s_graph_count == 0) {
+            should_record = true;
+        } else {
+            int last_idx = (s_graph_head - 1 + CONFIG_GRAPH_BUFFER_SIZE) % CONFIG_GRAPH_BUFFER_SIZE;
+            // Prevent duplicate records within 120 seconds
+            if ((now - (time_t)s_graph_buffer[last_idx].timestamp) >= 120) {
+                should_record = true;
+            }
+        }
+        if (should_record) {
+            s_graph_buffer[s_graph_head].timestamp = (uint32_t)now;
+            s_graph_buffer[s_graph_head].outdoor_temp = outdoor_temp;
+            s_graph_buffer[s_graph_head].indoor_temp = indoor_temp;
+            s_graph_buffer[s_graph_head].lux = lux;
+            s_graph_head = (s_graph_head + 1) % CONFIG_GRAPH_BUFFER_SIZE;
+            if (s_graph_count < CONFIG_GRAPH_BUFFER_SIZE) {
+                s_graph_count++;
+            }
+        }
+        xSemaphoreGive(s_graph_mutex);
+    }
+
+    ESP_LOGI(TAG, "Sample added: Temp=%.1f C, Lux=%.1f lx, Indoor=%.1f C (Slope-N=%d, Graph-N=%d)",
+             outdoor_temp, lux, indoor_temp, s_sample_count, s_graph_count);
 }
 
 bool thermal_logic_get_latest_sample(climate_sample_t *out_sample)
@@ -52,6 +95,37 @@ bool thermal_logic_get_latest_sample(climate_sample_t *out_sample)
     int latest_idx = (s_head_idx - 1 + CONFIG_HISTORY_BUFFER_SIZE) % CONFIG_HISTORY_BUFFER_SIZE;
     *out_sample = s_history[latest_idx];
     return true;
+}
+
+int thermal_logic_get_graph_count(void)
+{
+    int count = 0;
+    if (s_graph_mutex) {
+        xSemaphoreTake(s_graph_mutex, portMAX_DELAY);
+        count = s_graph_count;
+        xSemaphoreGive(s_graph_mutex);
+    }
+    return count;
+}
+
+int thermal_logic_get_graph_samples_range(graph_sample_t *out_samples, int offset, int max_count)
+{
+    if (!out_samples || offset < 0 || max_count <= 0) return 0;
+    int read_count = 0;
+    if (s_graph_mutex) {
+        xSemaphoreTake(s_graph_mutex, portMAX_DELAY);
+        if (offset < s_graph_count) {
+            int available = s_graph_count - offset;
+            read_count = (available < max_count) ? available : max_count;
+            int start_idx = (s_graph_count < CONFIG_GRAPH_BUFFER_SIZE) ? 0 : s_graph_head;
+            for (int i = 0; i < read_count; i++) {
+                int idx = (start_idx + offset + i) % CONFIG_GRAPH_BUFFER_SIZE;
+                out_samples[i] = s_graph_buffer[idx];
+            }
+        }
+        xSemaphoreGive(s_graph_mutex);
+    }
+    return read_count;
 }
 
 // Simple linear slope calculation (units per minute or sample step)

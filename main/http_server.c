@@ -124,6 +124,55 @@ static esp_err_t history_api_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+// Handler for /api/graph (streaming 24h temperature and lux samples)
+static esp_err_t graph_api_handler(httpd_req_t *req)
+{
+    int count = thermal_logic_get_graph_count();
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache, no-store, must-revalidate");
+    httpd_resp_send_chunk(req, "[", 1);
+
+    if (count > 0) {
+        #define GRAPH_CHUNK_SAMPLES 16
+        graph_sample_t chunk_buf[GRAPH_CHUNK_SAMPLES];
+        char json_buf[1024];
+
+        int sent = 0;
+        while (sent < count) {
+            int to_read = count - sent;
+            if (to_read > GRAPH_CHUNK_SAMPLES) to_read = GRAPH_CHUNK_SAMPLES;
+            int n = thermal_logic_get_graph_samples_range(chunk_buf, sent, to_read);
+            if (n <= 0) break;
+
+            int offset = 0;
+            for (int i = 0; i < n; i++) {
+                int len = snprintf(json_buf + offset, sizeof(json_buf) - offset,
+                    "%s{\"t\":%lu,\"out\":%.1f,\"in\":%.1f,\"lx\":%.1f}",
+                    (sent + i > 0) ? "," : "",
+                    (unsigned long)chunk_buf[i].timestamp,
+                    chunk_buf[i].outdoor_temp,
+                    chunk_buf[i].indoor_temp,
+                    chunk_buf[i].lux);
+                if (len > 0) {
+                    offset += len;
+                }
+                if (sizeof(json_buf) - offset < 80) {
+                    httpd_resp_send_chunk(req, json_buf, offset);
+                    offset = 0;
+                }
+            }
+            if (offset > 0) {
+                httpd_resp_send_chunk(req, json_buf, offset);
+            }
+            sent += n;
+        }
+    }
+
+    httpd_resp_send_chunk(req, "]", 1);
+    httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
+}
+
 // Root Dashboard Handler
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
@@ -155,6 +204,13 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         ".audio-item{margin:8px 0;padding:10px;background:#f8f9fa;border-radius:8px;}"
         ".audio-item label{font-weight:bold;display:block;margin-bottom:4px;font-size:13px;}"
         "audio{width:100%;height:32px;}"
+        ".chart-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;}"
+        ".chart-legend{display:flex;flex-wrap:wrap;justify-content:center;gap:12px;margin-bottom:10px;font-size:12px;color:#555;}"
+        ".legend-item{display:flex;align-items:center;gap:5px;}"
+        ".dot{width:9px;height:9px;border-radius:50%;display:inline-block;}"
+        "#chart-wrap{position:relative;width:100%;min-height:180px;}"
+        "#chart-svg{width:100%;height:auto;display:none;user-select:none;touch-action:none;}"
+        "#chart-tooltip{position:absolute;display:none;background:rgba(20,25,35,0.92);color:#fff;padding:8px 12px;border-radius:8px;font-size:11px;line-height:1.5;pointer-events:none;z-index:20;box-shadow:0 4px 12px rgba(0,0,0,0.18);}"
         "</style></head><body>"
         "<div class=\"container\">"
         "<div class=\"card\">"
@@ -167,6 +223,22 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "<div class=\"stat-box\"><div class=\"stat-label\">外気照度</div><div class=\"stat-val\" id=\"lux-val\">-- lx</div></div>"
         "<div class=\"stat-box\"><div class=\"stat-label\">外気温</div><div class=\"stat-val\" id=\"out-temp-val\">-- ℃</div></div>"
         "<div class=\"stat-box\"><div class=\"stat-label\">室内温度</div><div class=\"stat-val\" id=\"in-temp-val\">-- ℃</div></div>"
+        "</div>"
+        "</div>"
+        "<div class=\"card\">"
+        "<div class=\"chart-header\">"
+        "<h2 style=\"margin:0;border:none;padding:0;\">📈 直近24時間 環境グラフ</h2>"
+        "<span id=\"chart-info\" style=\"font-size:12px;color:#777;\"></span>"
+        "</div>"
+        "<div class=\"chart-legend\">"
+        "<span class=\"legend-item\"><span class=\"dot\" style=\"background:#ea4335;\"></span>室内温度 [℃]</span>"
+        "<span class=\"legend-item\"><span class=\"dot\" style=\"background:#1a73e8;\"></span>外気温 [℃]</span>"
+        "<span class=\"legend-item\"><span class=\"dot\" style=\"background:#f9ab00;\"></span>外気照度 [lx] (右軸)</span>"
+        "</div>"
+        "<div id=\"chart-wrap\">"
+        "<div id=\"chart-msg\" style=\"text-align:center;color:#888;padding:40px 0;font-size:13px;\">グラフデータ取得中...</div>"
+        "<svg id=\"chart-svg\" viewBox=\"0 0 600 240\"></svg>"
+        "<div id=\"chart-tooltip\"></div>"
         "</div>"
         "</div>"
         "<div class=\"card\">"
@@ -194,6 +266,7 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "</div>"
         "</div>"
         "<script>"
+        "let gGraphData=[];"
         "function updateStatus(){"
         "  fetch('/api/status').then(r=>r.json()).then(d=>{"
         "    document.getElementById('curtain-state').innerText = d.curtain_state || '--';"
@@ -218,6 +291,139 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "    tbody.innerHTML=h;"
         "  }).catch(e=>console.error(e));"
         "}"
+        "function updateGraph(){"
+        "  fetch('/api/graph').then(r=>r.json()).then(data=>{"
+        "    gGraphData=data;"
+        "    renderGraph(data);"
+        "  }).catch(e=>console.error(e));"
+        "}"
+        "function renderGraph(data){"
+        "  const msg=document.getElementById('chart-msg');"
+        "  const svg=document.getElementById('chart-svg');"
+        "  const info=document.getElementById('chart-info');"
+        "  if(!data||data.length===0){"
+        "    msg.innerText='データ収集中（毎5分ごとに自動記録されます）';"
+        "    msg.style.display='block';svg.style.display='none';info.innerText='';"
+        "    return;"
+        "  }"
+        "  if(data.length===1){"
+        "    msg.innerText='計測中（1件記録済: 次回計測でグラフ描画が始まります）';"
+        "    msg.style.display='block';svg.style.display='none';info.innerText='1件記録済';"
+        "    return;"
+        "  }"
+        "  msg.style.display='none';svg.style.display='block';"
+        "  info.innerText=data.length+'件 ('+(data.length*5/60).toFixed(1)+'時間分)';"
+        "  const W=600,H=240,pL=42,pR=45,pT=18,pB=26;"
+        "  const pW=W-pL-pR,pH=H-pT-pB;"
+        "  let minT=999,maxT=-999,maxL=300;"
+        "  data.forEach(d=>{"
+        "    if(d.in>-40){if(d.in<minT)minT=d.in;if(d.in>maxT)maxT=d.in;}"
+        "    if(d.out>-40){if(d.out<minT)minT=d.out;if(d.out>maxT)maxT=d.out;}"
+        "    if(d.lx>maxL)maxL=d.lx;"
+        "  });"
+        "  if(minT===999){minT=10;maxT=30;}"
+        "  minT=Math.floor(minT-1);maxT=Math.ceil(maxT+1);"
+        "  if(maxT-minT<4)maxT=minT+4;"
+        "  maxL=Math.ceil(maxL/200)*200;"
+        "  if(maxL<500)maxL=500;"
+        "  const t0=data[0].t;"
+        "  const t1=(data[data.length-1].t>t0)?data[data.length-1].t:t0+300;"
+        "  const getX=t=>pL+((t-t0)/(t1-t0))*pW;"
+        "  const getYT=v=>pT+pH-((v-minT)/(maxT-minT))*pH;"
+        "  const getYL=l=>pT+pH-(Math.max(0,l)/maxL)*pH;"
+        "  let s='';"
+        "  const yTicks=4;"
+        "  for(let i=0;i<=yTicks;i++){"
+        "    const yVal=pT+(pH/yTicks)*i;"
+        "    const tVal=maxT-((maxT-minT)/yTicks)*i;"
+        "    const lVal=Math.round(maxL-(maxL/yTicks)*i);"
+        "    s+='<line x1=\"'+pL+'\" y1=\"'+yVal+'\" x2=\"'+(pL+pW)+'\" y2=\"'+yVal+'\" stroke=\"#e5e7eb\" stroke-dasharray=\"3,3\"/>';"
+        "    s+='<text x=\"'+(pL-6)+'\" y=\"'+(yVal+3)+'\" fill=\"#777\" font-size=\"10\" text-anchor=\"end\">'+tVal.toFixed(0)+'℃</text>';"
+        "    s+='<text x=\"'+(pL+pW+6)+'\" y=\"'+(yVal+3)+'\" fill=\"#f9ab00\" font-size=\"10\" text-anchor=\"start\">'+lVal+'lx</text>';"
+        "  }"
+        "  const xTicks=Math.min(5,data.length);"
+        "  for(let i=0;i<xTicks;i++){"
+        "    const frac=i/(xTicks-1);"
+        "    const xVal=pL+frac*pW;"
+        "    const tVal=t0+frac*(t1-t0);"
+        "    const dt=new Date(tVal*1000);"
+        "    const timeStr=String(dt.getHours()).padStart(2,'0')+':'+String(dt.getMinutes()).padStart(2,'0');"
+        "    s+='<text x=\"'+xVal+'\" y=\"'+(pT+pH+18)+'\" fill=\"#888\" font-size=\"10\" text-anchor=\"middle\">'+timeStr+'</text>';"
+        "  }"
+        "  let luxPts='';"
+        "  data.forEach((d,i)=>{luxPts+=(i===0?'M ':' L ')+getX(d.t).toFixed(1)+' '+getYL(d.lx).toFixed(1);});"
+        "  if(data.length>0){"
+        "    s+='<path d=\"'+luxPts+' L '+getX(data[data.length-1].t).toFixed(1)+' '+(pT+pH)+' L '+getX(data[0].t).toFixed(1)+' '+(pT+pH)+' Z\" fill=\"rgba(249,171,0,0.12)\" stroke=\"#f9ab00\" stroke-width=\"1.2\"/>';"
+        "  }"
+        "  let outPts='';"
+        "  data.forEach(d=>{if(d.out>-40)outPts+=getX(d.t).toFixed(1)+','+getYT(d.out).toFixed(1)+' ';});"
+        "  s+='<polyline points=\"'+outPts+'\" fill=\"none\" stroke=\"#1a73e8\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>';"
+        "  let inPts='';"
+        "  data.forEach(d=>{if(d.in>-40)inPts+=getX(d.t).toFixed(1)+','+getYT(d.in).toFixed(1)+' ';});"
+        "  s+='<polyline points=\"'+inPts+'\" fill=\"none\" stroke=\"#ea4335\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>';"
+        "  s+='<g id=\"cursor-grp\" style=\"display:none;\">';"
+        "  s+='<line id=\"cur-line\" x1=\"0\" y1=\"'+pT+'\" x2=\"0\" y2=\"'+(pT+pH)+'\" stroke=\"#666\" stroke-dasharray=\"3,3\"/>';"
+        "  s+='<circle id=\"dot-in\" r=\"4\" fill=\"#ea4335\" stroke=\"#fff\" stroke-width=\"1.5\"/>';"
+        "  s+='<circle id=\"dot-out\" r=\"4\" fill=\"#1a73e8\" stroke=\"#fff\" stroke-width=\"1.5\"/>';"
+        "  s+='<circle id=\"dot-lux\" r=\"4\" fill=\"#f9ab00\" stroke=\"#fff\" stroke-width=\"1.5\"/>';"
+        "  s+='</g>';"
+        "  s+='<rect id=\"chart-overlay\" x=\"'+pL+'\" y=\"'+pT+'\" width=\"'+pW+'\" height=\"'+pH+'\" fill=\"transparent\" style=\"cursor:crosshair;\"/>';"
+        "  svg.innerHTML=s;"
+        "  attachChartEvents(pL,pW,pT,pH,minT,maxT,maxL,t0,t1);"
+        "}"
+        "function attachChartEvents(pL,pW,pT,pH,minT,maxT,maxL,t0,t1){"
+        "  const overlay=document.getElementById('chart-overlay');"
+        "  const svg=document.getElementById('chart-svg');"
+        "  const grp=document.getElementById('cursor-grp');"
+        "  const line=document.getElementById('cur-line');"
+        "  const dotIn=document.getElementById('dot-in');"
+        "  const dotOut=document.getElementById('dot-out');"
+        "  const dotLux=document.getElementById('dot-lux');"
+        "  const tt=document.getElementById('chart-tooltip');"
+        "  const wrap=document.getElementById('chart-wrap');"
+        "  if(!overlay||!gGraphData||gGraphData.length===0)return;"
+        "  function onMove(e){"
+        "    const rect=svg.getBoundingClientRect();"
+        "    const cx=e.touches?e.touches[0].clientX:e.clientX;"
+        "    const cy=e.touches?e.touches[0].clientY:e.clientY;"
+        "    const svgX=((cx-rect.left)/rect.width)*600;"
+        "    if(svgX<pL||svgX>pL+pW){onLeave();return;}"
+        "    const tTarget=t0+((svgX-pL)/pW)*(t1-t0);"
+        "    let best=gGraphData[0],bestDiff=Math.abs(best.t-tTarget);"
+        "    for(let i=1;i<gGraphData.length;i++){"
+        "      const diff=Math.abs(gGraphData[i].t-tTarget);"
+        "      if(diff<bestDiff){bestDiff=diff;best=gGraphData[i];}"
+        "    }"
+        "    const ptX=pL+((best.t-t0)/(t1-t0))*pW;"
+        "    const getYT=v=>pT+pH-((v-minT)/(maxT-minT))*pH;"
+        "    const getYL=l=>pT+pH-(Math.max(0,l)/maxL)*pH;"
+        "    grp.style.display='block';"
+        "    line.setAttribute('x1',ptX);line.setAttribute('x2',ptX);"
+        "    dotIn.setAttribute('cx',ptX);dotIn.setAttribute('cy',getYT(best.in));"
+        "    dotOut.setAttribute('cx',ptX);dotOut.setAttribute('cy',getYT(best.out));"
+        "    dotLux.setAttribute('cx',ptX);dotLux.setAttribute('cy',getYL(best.lx));"
+        "    const dt=new Date(best.t*1000);"
+        "    const mo=dt.getMonth()+1,da=dt.getDate();"
+        "    const ho=String(dt.getHours()).padStart(2,'0'),mi=String(dt.getMinutes()).padStart(2,'0');"
+        "    tt.innerHTML='<div style=\"font-weight:bold;margin-bottom:2px;\">'+mo+'/'+da+' '+ho+':'+mi+'</div>'"
+        "      +'<div style=\"color:#ff8a80;\">● 室内: <b>'+(best.in>-40?best.in.toFixed(1)+' ℃':'--')+'</b></div>'"
+        "      +'<div style=\"color:#82b1ff;\">● 外気: <b>'+(best.out>-40?best.out.toFixed(1)+' ℃':'--')+'</b></div>'"
+        "      +'<div style=\"color:#ffe57f;\">● 照度: <b>'+best.lx.toFixed(1)+' lx</b></div>';"
+        "    tt.style.display='block';"
+        "    const wrapRect=wrap.getBoundingClientRect();"
+        "    let left=cx-wrapRect.left+12;"
+        "    if(left+130>wrapRect.width)left=cx-wrapRect.left-140;"
+        "    let top=cy-wrapRect.top-55;"
+        "    if(top<0)top=10;"
+        "    tt.style.left=left+'px';"
+        "    tt.style.top=top+'px';"
+        "  }"
+        "  function onLeave(){grp.style.display='none';tt.style.display='none';}"
+        "  overlay.addEventListener('mousemove',onMove);"
+        "  overlay.addEventListener('mouseleave',onLeave);"
+        "  overlay.addEventListener('touchmove',onMove,{passive:true});"
+        "  overlay.addEventListener('touchend',onLeave);"
+        "}"
         "function testCast(){"
         "  const msg = document.getElementById('cast-msg');"
         "  msg.style.display = 'block';"
@@ -227,7 +433,9 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "}"
         "updateStatus();"
         "updateHistory();"
+        "updateGraph();"
         "setInterval(()=>{ updateStatus(); updateHistory(); }, 10000);"
+        "setInterval(()=>{ updateGraph(); }, 60000);"
         "</script></body></html>";
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
@@ -255,6 +463,11 @@ static esp_err_t audio_get_handler(httpd_req_t *req)
     // Route /api/history
     if (strcmp(uri, "/api/history") == 0) {
         return history_api_handler(req);
+    }
+
+    // Route /api/graph
+    if (strcmp(uri, "/api/graph") == 0) {
+        return graph_api_handler(req);
     }
 
     // Route / or /index.html

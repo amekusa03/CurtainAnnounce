@@ -34,9 +34,18 @@ typedef struct {
     time_t timestamp;
 } climate_sample_t;
 
+typedef struct {
+    uint32_t timestamp;
+    float outdoor_temp;
+    float indoor_temp;
+    float lux;
+} graph_sample_t;
+
 void thermal_logic_init(void);
 void thermal_logic_add_sample(float outdoor_temp, float lux, float indoor_temp);
 bool thermal_logic_get_latest_sample(climate_sample_t *out_sample);
+int thermal_logic_get_graph_count(void);
+int thermal_logic_get_graph_samples_range(graph_sample_t *out_samples, int offset, int max_count);
 announce_action_t thermal_logic_evaluate(void);
 curtain_state_t thermal_logic_get_curtain_state(void);
 window_state_t thermal_logic_get_window_state(void);
