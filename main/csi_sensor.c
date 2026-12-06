@@ -22,7 +22,7 @@ static const char *TAG = "CSI_SENSOR";
 #define CSI_MAX_SUBCARRIERS 64
 #define CSI_MAX_BYTES       (CSI_MAX_SUBCARRIERS * 2)
 #define CSI_QUEUE_LEN       24
-#define CSI_EMA_ALPHA       0.08f
+#define CSI_EMA_ALPHA       0.18f
 
 typedef struct {
     int8_t   rssi;

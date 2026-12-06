@@ -14,6 +14,7 @@
 #include "announce_history.h"
 #include "thermal_logic.h"
 #include "csi_sensor.h"
+#include "matter_notifier.h"
 
 static const char *TAG = "HTTP_SERVER";
 static httpd_handle_t s_server = NULL;
@@ -22,15 +23,25 @@ static httpd_handle_t s_server = NULL;
 
 static bool s_cast_in_progress = false;
 
-// Task to play test audio on Google Home without blocking HTTP server
+// Task to trigger test notification on Google Home (via Matter bridge or CastV2)
 static void test_cast_task(void *pvParameters)
 {
+#if CONFIG_USE_MATTER_BRIDGE
+    esp_err_t res = matter_notifier_send_slot(MATTER_SLOT_TEST);
+    const char *detail = (res == ESP_OK)
+        ? "Web管理画面よりテスト実行 (Matter通知成功 / slot 5)"
+        : "Web管理画面よりテスト実行 (Matter通知失敗 / slot 5)";
+#else
     char media_url[256];
     snprintf(media_url, sizeof(media_url), "http://%s%s",
              wifi_manager_get_ip_str(), AUDIO_TEST_PATH);
 
     ESP_LOGI(TAG, "Triggering test cast to %s: %s", CONFIG_GOOGLE_HOME_IP, media_url);
     esp_err_t res = cast_client_play_url(CONFIG_GOOGLE_HOME_IP, CONFIG_GOOGLE_HOME_PORT, media_url);
+    const char *detail = (res == ESP_OK)
+        ? "Web管理画面よりテスト実行 (再生成功)"
+        : "Web管理画面よりテスト実行 (接続失敗)";
+#endif
 
     climate_sample_t latest;
     bool has_sample = thermal_logic_get_latest_sample(&latest);
@@ -38,9 +49,7 @@ static void test_cast_task(void *pvParameters)
     float in_t = has_sample ? latest.indoor_temp : 0.0f;
     float lx = has_sample ? latest.lux : 0.0f;
 
-    announce_history_add("テスト再生",
-                         res == ESP_OK ? "Web管理画面よりテスト実行 (再生成功)" : "Web管理画面よりテスト実行 (接続失敗)",
-                         out_t, in_t, lx, res == ESP_OK);
+    announce_history_add("テスト再生", detail, out_t, in_t, lx, res == ESP_OK);
 
     s_cast_in_progress = false;
     vTaskDelete(NULL);
@@ -371,7 +380,11 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "<div class=\"container\">"
         "<div class=\"card\">"
         "<h1>🏠 窓とカーテン開閉予測システム</h1>"
-        "<p style=\"font-size:13px;color:#666;margin:0 0 16px 0;\">Google Home (192.168.11.7) 連携中</p>"
+#if CONFIG_USE_MATTER_BRIDGE
+        "<p style=\"font-size:13px;color:#666;margin:0 0 16px 0;\">Google Home 連携中 (Matter 親機経由)</p>"
+#else
+        "<p style=\"font-size:13px;color:#666;margin:0 0 16px 0;\">Google Home (" CONFIG_GOOGLE_HOME_IP ") 連携中</p>"
+#endif
         "<h2>現在ステータス</h2>"
         "<div class=\"grid\">"
         "<div class=\"stat-box\"><div class=\"stat-label\">カーテン状態</div><div class=\"stat-val\" id=\"curtain-state\">--</div></div>"
@@ -614,125 +627,6 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "    if(top<0)top=10;"
         "    tt.style.left=left+'px';"
         "    tt.style.top=top+'px';"
-        "  }"
-        "  function onLeave(){grp.style.display='none';tt.style.display='none';}"
-        "  overlay.addEventListener('mousemove',onMove);"
-        "  overlay.addEventListener('mouseleave',onLeave);"
-        "  overlay.addEventListener('touchmove',onMove,{passive:true});"
-        "  overlay.addEventListener('touchend',onLeave);"
-        "}"
-        "function updateCsiLong(){"
-        "  fetch('/api/csi_long').then(r=>r.json()).then(d=>{"
-        "    gCsiLongData=d.samples||[];"
-        "    renderCsiLongGraph(gCsiLongData,d.threshold||gCsiThreshold);"
-        "  }).catch(e=>console.error(e));"
-        "}"
-        "function fmtCsiTime(t){"
-        "  if(t>1600000000){"
-        "    const dt=new Date(t*1000);"
-        "    return String(dt.getHours()).padStart(2,'0')+':'+String(dt.getMinutes()).padStart(2,'0');"
-        "  }"
-        "  return Math.round(t/60)+'m';"
-        "}"
-        "function renderCsiLongGraph(data,th){"
-        "  const msg=document.getElementById('csi-long-msg');"
-        "  const svg=document.getElementById('csi-long-svg');"
-        "  const info=document.getElementById('csi-long-info');"
-        "  const sumEl=document.getElementById('csi-long-summary');"
-        "  if(!data||data.length===0){"
-        "    msg.innerText='1分ごとの履歴収集中（1分経過後に記録が始まります）';"
-        "    msg.style.display='block';svg.style.display='none';info.innerText='';sumEl.innerText='データ待機中';"
-        "    return;"
-        "  }"
-        "  let totA=0,peakM=0;"
-        "  data.forEach(d=>{totA+=d.a;if(d.m>peakM)peakM=d.m;});"
-        "  const meanA=totA/data.length;"
-        "  sumEl.innerHTML='全期間平均: <b>'+meanA.toFixed(2)+'</b> ／ 最大ピーク: <b style=\"color:#e37400;\">'+peakM.toFixed(2)+'</b>';"
-        "  if(data.length===1){"
-        "    msg.innerText='1件記録済（2分経過後からグラフ描画が始まります）';"
-        "    msg.style.display='block';svg.style.display='none';info.innerText='1分分';"
-        "    return;"
-        "  }"
-        "  msg.style.display='none';svg.style.display='block';"
-        "  info.innerText=data.length+'分 ('+(data.length/60).toFixed(1)+'時間分)';"
-        "  const W=600,H=180,pL=42,pR=16,pT=14,pB=24;"
-        "  const pW=W-pL-pR,pH=H-pT-pB;"
-        "  let maxS=Math.max(th*1.3,peakM);"
-        "  maxS=Math.ceil(maxS/5)*5;"
-        "  if(maxS<10)maxS=10;"
-        "  const n=data.length;"
-        "  const getX=i=>pL+(i/(n-1))*pW;"
-        "  const getY=v=>pT+pH-(Math.min(Math.max(0,v),maxS)/maxS)*pH;"
-        "  let s='';"
-        "  for(let i=0;i<=4;i++){"
-        "    const yVal=pT+(pH/4)*i;"
-        "    const sVal=maxS-(maxS/4)*i;"
-        "    s+='<line x1=\"'+pL+'\" y1=\"'+yVal+'\" x2=\"'+(pL+pW)+'\" y2=\"'+yVal+'\" stroke=\"#e5e7eb\" stroke-dasharray=\"3,3\"/>';"
-        "    s+='<text x=\"'+(pL-6)+'\" y=\"'+(yVal+3)+'\" fill=\"#777\" font-size=\"10\" text-anchor=\"end\">'+sVal.toFixed(0)+'</text>';"
-        "  }"
-        "  const xTicks=Math.min(5,n);"
-        "  for(let i=0;i<xTicks;i++){"
-        "    const idx=Math.round((i/(xTicks-1))*(n-1));"
-        "    s+='<text x=\"'+getX(idx).toFixed(1)+'\" y=\"'+(pT+pH+16)+'\" fill=\"#888\" font-size=\"10\" text-anchor=\"middle\">'+fmtCsiTime(data[idx].t)+'</text>';"
-        "  }"
-        "  const thY=getY(th).toFixed(1);"
-        "  s+='<line x1=\"'+pL+'\" y1=\"'+thY+'\" x2=\"'+(pL+pW)+'\" y2=\"'+thY+'\" stroke=\"#ea4335\" stroke-width=\"1.2\" stroke-dasharray=\"5,4\"/>';"
-        "  let maxArea='',maxLine='',avgLine='';"
-        "  data.forEach((d,i)=>{"
-        "    const x=getX(i).toFixed(1),ym=getY(d.m).toFixed(1),ya=getY(d.a).toFixed(1);"
-        "    maxArea+=(i===0?'M ':' L ')+x+' '+ym;"
-        "    maxLine+=x+','+ym+' ';"
-        "    avgLine+=x+','+ya+' ';"
-        "  });"
-        "  s+='<path d=\"'+maxArea+' L '+getX(n-1).toFixed(1)+' '+(pT+pH)+' L '+getX(0).toFixed(1)+' '+(pT+pH)+' Z\" fill=\"rgba(249,171,0,0.16)\"/>';"
-        "  s+='<polyline points=\"'+maxLine+'\" fill=\"none\" stroke=\"#f9ab00\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>';"
-        "  s+='<polyline points=\"'+avgLine+'\" fill=\"none\" stroke=\"#0f9d58\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>';"
-        "  s+='<g id=\"csi-long-cur\" style=\"display:none;\"><line id=\"csi-long-line\" x1=\"0\" y1=\"'+pT+'\" x2=\"0\" y2=\"'+(pT+pH)+'\" stroke=\"#666\" stroke-dasharray=\"3,3\"/><circle id=\"csi-long-dotm\" r=\"3.5\" fill=\"#f9ab00\" stroke=\"#fff\" stroke-width=\"1.5\"/><circle id=\"csi-long-dota\" r=\"3.5\" fill=\"#0f9d58\" stroke=\"#fff\" stroke-width=\"1.5\"/></g>';"
-        "  s+='<rect id=\"csi-long-overlay\" x=\"'+pL+'\" y=\"'+pT+'\" width=\"'+pW+'\" height=\"'+pH+'\" fill=\"transparent\" style=\"cursor:crosshair;\"/>';"
-        "  svg.innerHTML=s;"
-        "  attachCsiLongEvents(pL,pW,pT,pH,maxS);"
-        "}"
-        "function attachCsiLongEvents(pL,pW,pT,pH,maxS){"
-        "  const overlay=document.getElementById('csi-long-overlay');"
-        "  const svg=document.getElementById('csi-long-svg');"
-        "  const grp=document.getElementById('csi-long-cur');"
-        "  const line=document.getElementById('csi-long-line');"
-        "  const dotM=document.getElementById('csi-long-dotm');"
-        "  const dotA=document.getElementById('csi-long-dota');"
-        "  const tt=document.getElementById('csi-long-tooltip');"
-        "  const wrap=document.getElementById('csi-long-wrap');"
-        "  if(!overlay||!gCsiLongData||gCsiLongData.length<2)return;"
-        "  function onMove(e){"
-        "    const rect=svg.getBoundingClientRect();"
-        "    const cx=e.touches?e.touches[0].clientX:e.clientX;"
-        "    const cy=e.touches?e.touches[0].clientY:e.clientY;"
-        "    const svgX=((cx-rect.left)/rect.width)*600;"
-        "    if(svgX<pL||svgX>pL+pW){onLeave();return;}"
-        "    const n=gCsiLongData.length;"
-        "    let idx=Math.round(((svgX-pL)/pW)*(n-1));"
-        "    if(idx<0)idx=0;if(idx>=n)idx=n-1;"
-        "    const d=gCsiLongData[idx];"
-        "    const ptX=pL+(idx/(n-1))*pW;"
-        "    const getY=v=>pT+pH-(Math.min(Math.max(0,v),maxS)/maxS)*pH;"
-        "    grp.style.display='block';"
-        "    line.setAttribute('x1',ptX);line.setAttribute('x2',ptX);"
-        "    dotM.setAttribute('cx',ptX);dotM.setAttribute('cy',getY(d.m));"
-        "    dotA.setAttribute('cx',ptX);dotA.setAttribute('cy',getY(d.a));"
-        "    let hdr=fmtCsiTime(d.t);"
-        "    if(d.t>1600000000){"
-        "      const dt=new Date(d.t*1000);"
-        "      hdr=(dt.getMonth()+1)+'/'+dt.getDate()+' '+hdr;"
-        "    }"
-        "    tt.innerHTML='<div style=\"font-weight:bold;margin-bottom:2px;\">'+hdr+'</div>'"
-        "      +'<div style=\"color:#a5d6a7;\">● 平均: <b>'+d.a.toFixed(2)+'</b></div>'"
-        "      +'<div style=\"color:#ffe082;\">● 最大: <b>'+d.m.toFixed(2)+'</b></div>';"
-        "    tt.style.display='block';"
-        "    const wrapRect=wrap.getBoundingClientRect();"
-        "    let left=cx-wrapRect.left+12;"
-        "    if(left+130>wrapRect.width)left=cx-wrapRect.left-140;"
-        "    let top=cy-wrapRect.top-55;"
-        "    if(top<0)top=10;"
-        "    tt.style.left=left+'px';tt.style.top=top+'px';"
         "  }"
         "  function onLeave(){grp.style.display='none';tt.style.display='none';}"
         "  overlay.addEventListener('mousemove',onMove);"

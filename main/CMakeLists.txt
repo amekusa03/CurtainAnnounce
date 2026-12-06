@@ -11,6 +11,7 @@ idf_component_register(
         "announce_history.c"
         "web_reporter.c"
         "csi_sensor.c"
+        "matter_notifier.c"
     INCLUDE_DIRS "."
     REQUIRES
         nvs_flash

@@ -15,7 +15,7 @@
 
 // Experimental Wi-Fi CSI Motion Sensor (1 = enabled, 0 = disabled)
 #define CONFIG_CSI_EXPERIMENT_ENABLED   1
-#define CONFIG_CSI_PING_INTERVAL_MS     100   // 10 Hz probe packets to gateway
+#define CONFIG_CSI_PING_INTERVAL_MS     250   // 4 Hz probe packets to gateway (lower power/heat)
 #define CONFIG_CSI_GRAPH_BUFFER_SIZE    120   // 120 seconds @ 1s resolution
 #define CONFIG_CSI_LONG_BUFFER_SIZE     1440  // 1440 minutes = 24 hours @ 1-min resolution
 #define CONFIG_CSI_DEFAULT_THRESHOLD    5.0f  // Default motion detection threshold
@@ -27,6 +27,12 @@
 
 // Google Home Port
 #define CONFIG_GOOGLE_HOME_PORT     8009
+
+// Notification Mode (1 = ESP32-C3 Matter Bridge POST /api/announce, 0 = Direct CastV2)
+#define CONFIG_USE_MATTER_BRIDGE    1
+#ifndef CONFIG_MATTER_ANNOUNCE_URL
+    #define CONFIG_MATTER_ANNOUNCE_URL "http://esp32-switchbot.local/api/announce"
+#endif
 
 // Local HTTP Server Port (for serving MP3 audio)
 #define CONFIG_LOCAL_HTTP_PORT      80

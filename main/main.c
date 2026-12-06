@@ -18,6 +18,7 @@
 #include "announce_history.h"
 #include "web_reporter.h"
 #include "csi_sensor.h"
+#include "matter_notifier.h"
 
 static const char *TAG = "MAIN_APP";
 
@@ -59,6 +60,10 @@ static void monitor_task(void *pvParameters)
             if (action != ANNOUNCE_NONE) {
                 ESP_LOGI(TAG, ">>> Triggered Action: %s <<<", thermal_logic_action_to_str(action));
 
+#if CONFIG_USE_MATTER_BRIDGE
+                int slot = matter_notifier_action_to_slot(action);
+                esp_err_t notify_res = matter_notifier_send_slot(slot);
+#else
                 const char *audio_path = thermal_logic_action_to_audio_path(action);
                 char media_url[256];
                 // Form URL e.g. http://192.168.11.xx/spiffs/win_open.mp3
@@ -68,15 +73,16 @@ static void monitor_task(void *pvParameters)
                 ESP_LOGI(TAG, "Casting to Google Home (%s)... URL: %s",
                          CONFIG_GOOGLE_HOME_IP, media_url);
 
-                esp_err_t cast_res = cast_client_play_url(CONFIG_GOOGLE_HOME_IP,
-                                                         CONFIG_GOOGLE_HOME_PORT,
-                                                         media_url);
-                bool is_ok = (cast_res == ESP_OK);
+                esp_err_t notify_res = cast_client_play_url(CONFIG_GOOGLE_HOME_IP,
+                                                            CONFIG_GOOGLE_HOME_PORT,
+                                                            media_url);
+#endif
+                bool is_ok = (notify_res == ESP_OK);
                 if (is_ok) {
                     thermal_logic_confirm_action(action);
                     ESP_LOGI(TAG, "Announcement broadcast successfully delivered.");
                 } else {
-                    ESP_LOGE(TAG, "Failed to cast announcement to Google Home.");
+                    ESP_LOGE(TAG, "Failed to deliver announcement notification.");
                 }
 
                 char detail[128];

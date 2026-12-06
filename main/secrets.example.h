@@ -22,6 +22,9 @@
 #define CONFIG_WEATHER_API_URL      "http://esp32-switchbot.local/api/sensor"
 #define CONFIG_WEATHER_API_TOKEN    ""
 
+// Matter Bridge Announce API Endpoint (ESP32-C3 parent device)
+#define CONFIG_MATTER_ANNOUNCE_URL  "http://esp32-switchbot.local/api/announce"
+
 // Curtain Announce Cloud Web Report API (Vercel)
 #define CONFIG_CURTAIN_REPORT_URL   "https://amekusa.vercel.app/api/curtain"
 #define CONFIG_CURTAIN_API_KEY      "YOUR_API_SECRET_KEY"
