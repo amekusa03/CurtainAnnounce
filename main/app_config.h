@@ -14,7 +14,7 @@
 #define CONFIG_WIFI_MAXIMUM_RETRY   5
 
 // Experimental Wi-Fi CSI Motion Sensor (1 = enabled, 0 = disabled)
-#define CONFIG_CSI_EXPERIMENT_ENABLED   1
+#define CONFIG_CSI_EXPERIMENT_ENABLED   0
 #define CONFIG_CSI_PING_INTERVAL_MS     250   // 4 Hz probe packets to gateway (lower power/heat)
 #define CONFIG_CSI_GRAPH_BUFFER_SIZE    120   // 120 seconds @ 1s resolution
 #define CONFIG_CSI_LONG_BUFFER_SIZE     1440  // 1440 minutes = 24 hours @ 1-min resolution
@@ -51,6 +51,8 @@
 #define CONFIG_LUX_DIM_THRESHOLD            150.0f // 室内が薄暗くなる基準照度
 #define CONFIG_LUX_WINTER_OPEN_MIN          180.0f // 冬の朝: 採光が有効になる照度
 #define CONFIG_LUX_WINTER_CLOSE_THRESHOLD   150.0f // 冬の夕方: 薄暗くなり断熱が必要になる照度
+#define CONFIG_LUX_WINTER_CLOSE_PRE_MAX     450.0f // 冬の先読み閉めを許可する照度上限（昼間の高照度誤爆防止）
+#define CONFIG_WINTER_CURTAIN_PRE_HOUR      15     // 15時以降は「冬・採光（開）」を抑止し、下降傾向での先読み閉めを許可
 #define CONFIG_LUX_SUMMER_HOT_CLOSE         1000.0f// 夏の昼: 強い直射日光（遮熱）
 #define CONFIG_LUX_SUMMER_COOL_OPEN         150.0f // 夏の夕〜夜: 日射消失（排熱）
 

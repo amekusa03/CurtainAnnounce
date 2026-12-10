@@ -15,9 +15,9 @@
 #include "wifi_manager.h"
 #include "ntp_client.h"
 
-static const char *TAG = "CSI_SENSOR";
-
 #if CONFIG_CSI_EXPERIMENT_ENABLED
+
+static const char *TAG = "CSI_SENSOR";
 
 #define CSI_MAX_SUBCARRIERS 64
 #define CSI_MAX_BYTES       (CSI_MAX_SUBCARRIERS * 2)

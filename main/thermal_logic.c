@@ -258,17 +258,23 @@ announce_action_t thermal_logic_evaluate(void)
     }
 
     if (is_cold_season) {
-        // 冬・採光（開）: 室内が明るくなり始め(180lx以上)、光量上昇 ＋ 気温上昇傾向
-        if (current_lux >= CONFIG_LUX_WINTER_OPEN_MIN && lux_slope > 10.0f && temp_slope >= -0.1f) {
+        // 冬・採光（開）: 夕方(15時)より前で、明るくなり始め(180lx以上)、光量上昇 ＋ 気温上昇傾向
+        bool can_open_time = !ntp_valid || (hour < CONFIG_WINTER_CURTAIN_PRE_HOUR);
+        if (can_open_time && current_lux >= CONFIG_LUX_WINTER_OPEN_MIN && lux_slope > 10.0f && temp_slope >= -0.1f) {
             if (s_curtain_state != CURTAIN_STATE_OPEN) {
                 action = ANNOUNCE_WINTER_LIGHT_OPEN;
             }
         }
-        // 冬・断熱（閉）: 室内が薄暗くなる(150lx以下) または日没傾向(下降傾き) ＋ 気温低下
-        else if ((current_lux <= CONFIG_LUX_WINTER_CLOSE_THRESHOLD || lux_slope < -20.0f) && temp_slope <= 0.1f) {
-            // 既に閉まっている場合はアナウンスしない
-            if (s_curtain_state != CURTAIN_STATE_CLOSED) {
-                action = ANNOUNCE_WINTER_COLD_CLOSE;
+        // 冬・断熱（閉）: 十分に暗い(150lx以下)、または夕方(15時以降)かつ450lx以下での日没下降傾向 ＋ 気温非上昇
+        else {
+            bool dark_close = (current_lux <= CONFIG_LUX_WINTER_CLOSE_THRESHOLD);
+            bool pre_sunset_time = !ntp_valid || (hour >= CONFIG_WINTER_CURTAIN_PRE_HOUR);
+            bool pre_sunset_close = pre_sunset_time && (current_lux <= CONFIG_LUX_WINTER_CLOSE_PRE_MAX) && (lux_slope < -20.0f);
+            if ((dark_close || pre_sunset_close) && temp_slope <= 0.1f) {
+                // 既に閉まっている場合はアナウンスしない
+                if (s_curtain_state != CURTAIN_STATE_CLOSED) {
+                    action = ANNOUNCE_WINTER_COLD_CLOSE;
+                }
             }
         }
     } else if (is_warm_season) {
