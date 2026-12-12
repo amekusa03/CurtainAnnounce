@@ -23,24 +23,55 @@ static httpd_handle_t s_server = NULL;
 
 static bool s_cast_in_progress = false;
 
+static const char *slot_label(int slot)
+{
+    switch (slot) {
+        case MATTER_SLOT_CURTAIN_OPEN:  return "カーテン開";
+        case MATTER_SLOT_CURTAIN_CLOSE: return "カーテン閉";
+        case MATTER_SLOT_WINDOW_OPEN:   return "窓開け";
+        case MATTER_SLOT_WINDOW_CLOSE:  return "窓閉め";
+        default:                        return "テスト通知";
+    }
+}
+
+#if !CONFIG_USE_MATTER_BRIDGE
+static const char *slot_audio_path(int slot)
+{
+    switch (slot) {
+        case MATTER_SLOT_CURTAIN_OPEN:  return AUDIO_WINTER_LIGHT_OPEN_PATH;
+        case MATTER_SLOT_CURTAIN_CLOSE: return AUDIO_WINTER_COLD_CLOSE_PATH;
+        case MATTER_SLOT_WINDOW_OPEN:   return AUDIO_MIDDAY_VENT_PATH;
+        case MATTER_SLOT_WINDOW_CLOSE:  return AUDIO_WINTER_WINDOW_CLOSE_PATH;
+        default:                        return AUDIO_TEST_PATH;
+    }
+}
+#endif
+
 // Task to trigger test notification on Google Home (via Matter bridge or CastV2)
 static void test_cast_task(void *pvParameters)
 {
+    int slot = (int)(intptr_t)pvParameters;
+    if (slot < 1 || slot > MATTER_SLOT_TEST) {
+        slot = MATTER_SLOT_TEST;
+    }
+    const char *label = slot_label(slot);
+    char detail[96];
+
 #if CONFIG_USE_MATTER_BRIDGE
-    esp_err_t res = matter_notifier_send_slot(MATTER_SLOT_TEST);
-    const char *detail = (res == ESP_OK)
-        ? "Web管理画面よりテスト実行 (Matter通知成功 / slot 5)"
-        : "Web管理画面よりテスト実行 (Matter通知失敗 / slot 5)";
+    esp_err_t res = matter_notifier_send_slot(slot);
+    snprintf(detail, sizeof(detail),
+             "Web管理画面よりテスト実行 (Matter通知%s / slot %d)",
+             (res == ESP_OK) ? "成功" : "失敗", slot);
 #else
     char media_url[256];
     snprintf(media_url, sizeof(media_url), "http://%s%s",
-             wifi_manager_get_ip_str(), AUDIO_TEST_PATH);
+             wifi_manager_get_ip_str(), slot_audio_path(slot));
 
-    ESP_LOGI(TAG, "Triggering test cast to %s: %s", CONFIG_GOOGLE_HOME_IP, media_url);
+    ESP_LOGI(TAG, "Triggering test cast (slot %d) to %s: %s", slot, CONFIG_GOOGLE_HOME_IP, media_url);
     esp_err_t res = cast_client_play_url(CONFIG_GOOGLE_HOME_IP, CONFIG_GOOGLE_HOME_PORT, media_url);
-    const char *detail = (res == ESP_OK)
-        ? "Web管理画面よりテスト実行 (再生成功)"
-        : "Web管理画面よりテスト実行 (接続失敗)";
+    snprintf(detail, sizeof(detail),
+             "Web管理画面よりテスト実行 (%s / slot %d)",
+             (res == ESP_OK) ? "再生成功" : "接続失敗", slot);
 #endif
 
     climate_sample_t latest;
@@ -49,24 +80,41 @@ static void test_cast_task(void *pvParameters)
     float in_t = has_sample ? latest.indoor_temp : 0.0f;
     float lx = has_sample ? latest.lux : 0.0f;
 
-    announce_history_add("テスト再生", detail, out_t, in_t, lx, res == ESP_OK);
+    char title[48];
+    snprintf(title, sizeof(title), "テスト (slot %d: %s)", slot, label);
+    announce_history_add(title, detail, out_t, in_t, lx, res == ESP_OK);
 
     s_cast_in_progress = false;
     vTaskDelete(NULL);
 }
 
-// Handler to trigger Google Home Cast
+// Handler to trigger Google Home test (supports ?slot=1..5, defaults to 5)
 static esp_err_t test_cast_handler(httpd_req_t *req)
 {
     if (s_cast_in_progress) {
-        const char *resp = "{\"status\":\"busy\",\"message\":\"Cast already in progress\"}";
+        const char *resp = "{\"status\":\"busy\",\"message\":\"Test already in progress\"}";
         httpd_resp_set_type(req, "application/json");
         httpd_resp_send(req, resp, strlen(resp));
         return ESP_OK;
     }
+
+    int slot = MATTER_SLOT_TEST;
+    char query[64];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        char slot_str[16];
+        if (httpd_query_key_value(query, "slot", slot_str, sizeof(slot_str)) == ESP_OK) {
+            int parsed = atoi(slot_str);
+            if (parsed >= 1 && parsed <= MATTER_SLOT_TEST) {
+                slot = parsed;
+            }
+        }
+    }
+
     s_cast_in_progress = true;
-    xTaskCreate(test_cast_task, "test_cast_task", 16384, NULL, 5, NULL);
-    const char *resp = "{\"status\":\"ok\",\"message\":\"Test cast requested\"}";
+    xTaskCreate(test_cast_task, "test_cast_task", 16384, (void *)(intptr_t)slot, 5, NULL);
+
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"status\":\"ok\",\"slot\":%d,\"message\":\"Test slot %d requested\"}", slot, slot);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_send(req, resp, strlen(resp));
     return ESP_OK;
@@ -376,6 +424,9 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         ".csi-controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin:8px 0 10px 0;padding:8px 12px;background:#f8f9fa;border-radius:8px;font-size:12px;}"
         ".btn-sm{background:#5f6368;color:#fff;border:none;padding:6px 12px;border-radius:6px;font-size:12px;cursor:pointer;font-weight:bold;}"
         ".btn-sm:hover{background:#44474a;}"
+        ".slot-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:10px;}"
+        ".btn-slot{background:#f1f3f4;color:#1a73e8;border:1px solid #d2e3fc;padding:10px 8px;border-radius:8px;font-size:13px;cursor:pointer;font-weight:bold;transition:0.2s;}"
+        ".btn-slot:hover{background:#e8f0fe;border-color:#1a73e8;}"
         "</style></head><body>"
         "<div class=\"container\">"
         "<div class=\"card\">"
@@ -448,9 +499,15 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "</div>"
         "</div>"
         "<div class=\"card\">"
-        "<h2>Google Home 動作確認テスト</h2>"
-        "<button class=\"btn\" onclick=\"testCast()\">Google Home でテスト音声を再生</button>"
-        "<div id=\"cast-msg\">リクエスト送信済み（再生開始までお待ちください）</div>"
+        "<h2>Google Home 動作確認テスト（スロット別）</h2>"
+        "<div class=\"slot-grid\">"
+        "<button class=\"btn-slot\" onclick=\"testSlot(1,'カーテン開')\">slot 1: カーテン開</button>"
+        "<button class=\"btn-slot\" onclick=\"testSlot(2,'カーテン閉')\">slot 2: カーテン閉</button>"
+        "<button class=\"btn-slot\" onclick=\"testSlot(3,'窓開け')\">slot 3: 窓開け</button>"
+        "<button class=\"btn-slot\" onclick=\"testSlot(4,'窓閉め')\">slot 4: 窓閉め</button>"
+        "</div>"
+        "<button class=\"btn\" onclick=\"testSlot(5,'テスト通知')\">slot 5: テスト通知を送信</button>"
+        "<div id=\"cast-msg\">リクエスト送信済み（Google Home の発話をご確認ください）</div>"
         "</div>"
         "<div class=\"card\">"
         "<h2>📢 アナウンス履歴（最新20件）</h2>"
@@ -878,11 +935,24 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "  overlay.addEventListener('touchmove',onMove,{passive:true});"
         "  overlay.addEventListener('touchend',onLeave);"
         "}"
-        "function testCast(){"
+        "function testSlot(slot, label){"
         "  const msg = document.getElementById('cast-msg');"
+        "  msg.style.color = '#1a73e8';"
+        "  msg.innerText = 'slot ' + slot + ' (' + label + ') を送信中...';"
         "  msg.style.display = 'block';"
-        "  fetch('/api/test_cast').then(r=>r.json()).then(()=>{"
-        "    setTimeout(()=>{ msg.style.display='none'; updateHistory(); }, 4000);"
+        "  fetch('/api/test_cast?slot=' + slot).then(r=>r.json()).then(d=>{"
+        "    if(d.status === 'busy'){"
+        "      msg.style.color = '#d93025';"
+        "      msg.innerText = '前回のテスト送信を処理中です。数秒後にお試しください。';"
+        "    } else {"
+        "      msg.style.color = '#28a745';"
+        "      msg.innerText = 'slot ' + slot + ' (' + label + ') リクエスト送信済み（Google Home の発話をご確認ください）';"
+        "    }"
+        "    setTimeout(()=>{ updateHistory(); }, 1500);"
+        "    setTimeout(()=>{ msg.style.display='none'; }, 5000);"
+        "  }).catch(()=>{"
+        "    msg.style.color = '#d93025';"
+        "    msg.innerText = '送信エラーが発生しました';"
         "  });"
         "}"
         "updateStatus();"
@@ -906,8 +976,8 @@ static esp_err_t audio_get_handler(httpd_req_t *req)
 {
     const char *uri = req->uri;
 
-    // Route /api/test_cast
-    if (strcmp(uri, "/api/test_cast") == 0) {
+    // Route /api/test_cast (with optional ?slot=1..5)
+    if (strncmp(uri, "/api/test_cast", 14) == 0) {
         return test_cast_handler(req);
     }
 
