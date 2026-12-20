@@ -2,8 +2,12 @@
 
 [English](#english-overview) | **日本語**
 
-> ⚡ **ステータス: 稼働テスト完了・実稼働中**  
-> ESP32-S3 単体での Google Home 連携・キャスト送信、温熱予測ロジック、および Web 管理画面の実装と検証が完了しました。
+> [!WARNING]
+> **アーカイブ・移行のお知らせ (Archived / Migrated)**  
+> 本プロジェクトは [amekusa03/Tempsensor](https://github.com/amekusa03/Tempsensor) へ統合・移行したため、このリポジトリはアーカイブされました。今後の開発・更新は移行先リポジトリをご参照ください。
+
+> ⚡ **ステータス: 移行済み・アーカイブ**  
+> 本リポジトリの内容は [https://github.com/amekusa03/Tempsensor](https://github.com/amekusa03/Tempsensor) へ移行しました。
 
 ---
 
@@ -136,6 +140,8 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 <a name="english-overview"></a>
 ## English Overview
+
+> **Note:** This repository has been **archived** and migrated to **[amekusa03/Tempsensor](https://github.com/amekusa03/Tempsensor)**. Please refer to the new repository for ongoing development.
 
 **CurtainAnnounce** is an autonomous thermal-predictive curtain announcement system running standalone on an **ESP32-S3** microcontroller.
 
